@@ -37,7 +37,7 @@ func New() extractors.Extractor {
 // Extract is the main function to extract the data.
 func (e *extractor) Extract(url string, option extractors.Options) ([]*extractors.Data, error) {
 	if strings.Contains(url, "v.douyin.com") {
-		req, err := http.NewRequest("GET", url, nil)
+		req, err := http.NewRequestWithContext(request.Context(), "GET", url, nil)
 		if err != nil {
 			return nil, errors.WithStack(err)
 		}

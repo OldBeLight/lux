@@ -32,7 +32,7 @@ var (
 	debug      bool
 	ctx        context.Context
 	optionsMu  sync.Mutex
-	scopedMu   sync.Mutex
+	scopedGate = make(chan struct{}, 1)
 )
 
 // Options defines common request options.
@@ -83,10 +83,29 @@ func CurrentOptions() Options {
 	return currentOptionsUnlocked()
 }
 
+// Context returns the current library-call context, or Background for legacy
+// callers that did not provide one.
+func Context() context.Context {
+	optionsMu.Lock()
+	defer optionsMu.Unlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 // WithOptions executes fn with request options scoped to this library call.
 func WithOptions(opt Options, fn func() error) error {
-	scopedMu.Lock()
-	defer scopedMu.Unlock()
+	callContext := opt.Context
+	if callContext == nil {
+		callContext = context.Background()
+	}
+	select {
+	case scopedGate <- struct{}{}:
+		defer func() { <-scopedGate }()
+	case <-callContext.Done():
+		return callContext.Err()
+	}
 
 	optionsMu.Lock()
 	previous := currentOptionsUnlocked()
@@ -134,51 +153,67 @@ func RequestWithOptions(method, url string, body io.Reader, headers map[string]s
 		Timeout:   15 * time.Minute,
 		Jar:       jar,
 	}
+	defer transport.CloseIdleConnections()
 
 	ctx := opt.Context
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	req, err := http.NewRequestWithContext(ctx, method, url, body)
+	baseRequest, err := http.NewRequestWithContext(ctx, method, url, body)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
 	for k, v := range config.FakeHeaders {
-		req.Header.Set(k, v)
+		baseRequest.Header.Set(k, v)
 	}
 	for k, v := range headers {
-		req.Header.Set(k, v)
+		baseRequest.Header.Set(k, v)
 	}
 	if _, ok := headers["Referer"]; !ok {
-		req.Header.Set("Referer", url)
+		baseRequest.Header.Set("Referer", url)
 	}
 	if opt.Cookie != "" {
 		// parse cookies in Netscape HTTP cookie format
 		cookies, _ := cookiemonster.ParseString(opt.Cookie)
 		if len(cookies) > 0 {
 			for _, c := range cookies {
-				req.AddCookie(c)
+				baseRequest.AddCookie(c)
 			}
 		} else {
 			// cookie is not Netscape HTTP format, set it directly
 			// a=b; c=d
-			req.Header.Set("Cookie", opt.Cookie)
+			baseRequest.Header.Set("Cookie", opt.Cookie)
 		}
 	}
 
 	if opt.UserAgent != "" {
-		req.Header.Set("User-Agent", opt.UserAgent)
+		baseRequest.Header.Set("User-Agent", opt.UserAgent)
 	}
 
 	if opt.Refer != "" {
-		req.Header.Set("Referer", opt.Refer)
+		baseRequest.Header.Set("Referer", opt.Refer)
 	}
 
 	var (
 		res          *http.Response
+		req          *http.Request
 		requestError error
 	)
 	for i := 0; ; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		req = baseRequest.Clone(ctx)
+		if i > 0 && baseRequest.Body != nil {
+			if baseRequest.GetBody == nil {
+				return nil, errors.New("request body cannot be replayed")
+			}
+			replay, err := baseRequest.GetBody()
+			if err != nil {
+				return nil, errors.WithStack(err)
+			}
+			req.Body = replay
+		}
 		res, requestError = client.Do(req)
 		if requestError == nil && res.StatusCode < 400 {
 			break
@@ -188,10 +223,16 @@ func RequestWithOptions(method, url string, body io.Reader, headers map[string]s
 				err = errors.Wrap(requestError, "request error")
 			} else {
 				err = errors.Errorf("%s request error: HTTP %d", url, res.StatusCode)
+				_ = res.Body.Close()
 			}
 			return nil, errors.WithStack(err)
 		}
-		time.Sleep(1 * time.Second)
+		if res != nil {
+			_ = res.Body.Close()
+		}
+		if err := waitContext(ctx, time.Second); err != nil {
+			return nil, err
+		}
 	}
 	if opt.Debug {
 		blue := color.New(color.FgBlue)
@@ -210,6 +251,17 @@ func RequestWithOptions(method, url string, body io.Reader, headers map[string]s
 		}
 	}
 	return res, nil
+}
+
+func waitContext(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func parseProxy(raw string) (*url.URL, error) {

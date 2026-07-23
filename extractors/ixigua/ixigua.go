@@ -58,7 +58,11 @@ func (e *extractor) Extract(url string, option extractors.Options) ([]*extractor
 	}
 
 	if strings.HasPrefix(url, "https://v.ixigua.com/") || strings.HasPrefix(url, "https://m.toutiao.com/") {
-		resp, err := http.Get(url)
+		req, err := http.NewRequestWithContext(request.Context(), http.MethodGet, url, nil)
+		if err != nil {
+			return nil, errors.WithStack(err)
+		}
+		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			return nil, errors.WithStack(err)
 		}

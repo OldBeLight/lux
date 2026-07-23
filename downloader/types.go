@@ -1,6 +1,7 @@
 package downloader
 
 import (
+	"context"
 	"sync"
 	"time"
 )
@@ -37,6 +38,7 @@ type ProgressEvent struct {
 
 type progressTracker struct {
 	mu         sync.Mutex
+	context    context.Context
 	callback   func(ProgressEvent)
 	outputPath string
 	total      int64
@@ -44,8 +46,12 @@ type progressTracker struct {
 	startedAt  time.Time
 }
 
-func newProgressTracker(callback func(ProgressEvent), outputPath string, total int64) *progressTracker {
+func newProgressTracker(ctx context.Context, callback func(ProgressEvent), outputPath string, total int64) *progressTracker {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return &progressTracker{
+		context:    ctx,
 		callback:   callback,
 		outputPath: outputPath,
 		total:      total,
@@ -54,20 +60,20 @@ func newProgressTracker(callback func(ProgressEvent), outputPath string, total i
 }
 
 func (tracker *progressTracker) emit(status ProgressStatus, url string, partIndex, partCount int) {
-	if tracker == nil {
+	if tracker == nil || tracker.context.Err() != nil {
 		return
 	}
 	tracker.mu.Lock()
 	event := tracker.snapshot(status, url, partIndex, partCount)
 	callback := tracker.callback
 	tracker.mu.Unlock()
-	if callback != nil {
+	if callback != nil && tracker.context.Err() == nil {
 		callback(event)
 	}
 }
 
 func (tracker *progressTracker) add(delta int64, status ProgressStatus, url string, partIndex, partCount int) {
-	if tracker == nil {
+	if tracker == nil || tracker.context.Err() != nil {
 		return
 	}
 	tracker.mu.Lock()
@@ -75,13 +81,13 @@ func (tracker *progressTracker) add(delta int64, status ProgressStatus, url stri
 	event := tracker.snapshot(status, url, partIndex, partCount)
 	callback := tracker.callback
 	tracker.mu.Unlock()
-	if callback != nil {
+	if callback != nil && tracker.context.Err() == nil {
 		callback(event)
 	}
 }
 
 func (tracker *progressTracker) setDownloaded(downloaded int64, status ProgressStatus, url string, partIndex, partCount int) {
-	if tracker == nil {
+	if tracker == nil || tracker.context.Err() != nil {
 		return
 	}
 	tracker.mu.Lock()
@@ -89,7 +95,7 @@ func (tracker *progressTracker) setDownloaded(downloaded int64, status ProgressS
 	event := tracker.snapshot(status, url, partIndex, partCount)
 	callback := tracker.callback
 	tracker.mu.Unlock()
-	if callback != nil {
+	if callback != nil && tracker.context.Err() == nil {
 		callback(event)
 	}
 }

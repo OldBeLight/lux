@@ -43,7 +43,7 @@ func getXSRFToken() (string, error) {
 		},
 	}
 	url := "https://weibo.com/ajax/getversion"
-	req, err := http.NewRequest(http.MethodHead, url, nil)
+	req, err := http.NewRequestWithContext(request.Context(), http.MethodHead, url, nil)
 	if err != nil {
 		return "", err
 	}

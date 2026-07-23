@@ -156,7 +156,9 @@ func extractBangumi(url, html string, extractOption extractors.Options) ([]*extr
 		if !slices.Contains(needDownloadItems, index+1) {
 			continue
 		}
-		wgp.Add()
+		if !wgp.AddContext(request.Context()) {
+			break
+		}
 		id := u.EpID
 		if id == 0 {
 			id = u.EpID
@@ -173,7 +175,9 @@ func extractBangumi(url, html string, extractOption extractors.Options) ([]*extr
 		}
 		go func(index int, options bilibiliOptions, extractedData []*extractors.Data) {
 			defer wgp.Done()
-			extractedData[index] = bilibiliDownload(options, extractOption)
+			if request.Context().Err() == nil {
+				extractedData[index] = bilibiliDownload(options, extractOption)
+			}
 		}(dataIndex, options, extractedData)
 		dataIndex++
 	}
@@ -284,7 +288,9 @@ func multiEpisodeDownload(url, html string, extractOption extractors.Options, pa
 		if !slices.Contains(needDownloadItems, index+1) {
 			continue
 		}
-		wgp.Add()
+		if !wgp.AddContext(request.Context()) {
+			break
+		}
 		options := bilibiliOptions{
 			url:      url,
 			html:     html,
@@ -295,7 +301,9 @@ func multiEpisodeDownload(url, html string, extractOption extractors.Options, pa
 		}
 		go func(index int, options bilibiliOptions, extractedData []*extractors.Data) {
 			defer wgp.Done()
-			extractedData[index] = bilibiliDownload(options, extractOption)
+			if request.Context().Err() == nil {
+				extractedData[index] = bilibiliDownload(options, extractOption)
+			}
 		}(dataIndex, options, extractedData)
 		dataIndex++
 	}
@@ -313,7 +321,9 @@ func multiPageDownload(url, html string, extractOption extractors.Options, pageD
 		if !slices.Contains(needDownloadItems, index+1) {
 			continue
 		}
-		wgp.Add()
+		if !wgp.AddContext(request.Context()) {
+			break
+		}
 		options := bilibiliOptions{
 			url:      url,
 			html:     html,
@@ -325,7 +335,9 @@ func multiPageDownload(url, html string, extractOption extractors.Options, pageD
 		}
 		go func(index int, options bilibiliOptions, extractedData []*extractors.Data) {
 			defer wgp.Done()
-			extractedData[index] = bilibiliDownload(options, extractOption)
+			if request.Context().Err() == nil {
+				extractedData[index] = bilibiliDownload(options, extractOption)
+			}
 		}(dataIndex, options, extractedData)
 		dataIndex++
 	}

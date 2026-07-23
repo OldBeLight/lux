@@ -2,6 +2,7 @@ package downloader
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -59,6 +60,7 @@ type Downloader struct {
 }
 
 type progressWriter struct {
+	context   context.Context
 	writer    io.Writer
 	tracker   *progressTracker
 	url       string
@@ -66,10 +68,32 @@ type progressWriter struct {
 	partCount int
 }
 
-func (writer *progressWriter) Write(p []byte) (int, error) {
+type contextWriter struct {
+	context context.Context
+	writer  io.Writer
+}
+
+func (writer *contextWriter) Write(p []byte) (int, error) {
+	if err := writer.context.Err(); err != nil {
+		return 0, err
+	}
 	n, err := writer.writer.Write(p)
-	if n > 0 {
+	if err == nil {
+		err = writer.context.Err()
+	}
+	return n, err
+}
+
+func (writer *progressWriter) Write(p []byte) (int, error) {
+	if err := writer.context.Err(); err != nil {
+		return 0, err
+	}
+	n, err := writer.writer.Write(p)
+	if n > 0 && writer.context.Err() == nil {
 		writer.tracker.add(int64(n), ProgressDownloading, writer.url, writer.partIndex, writer.partCount)
+	}
+	if err == nil {
+		err = writer.context.Err()
 	}
 	return n, err
 }
@@ -94,8 +118,33 @@ func New(option Options) *Downloader {
 	return downloader
 }
 
+func (downloader *Downloader) context() context.Context {
+	if downloader.option.Request.Context == nil {
+		return context.Background()
+	}
+	return downloader.option.Request.Context
+}
+
+func (downloader *Downloader) checkContext() error {
+	return downloader.context().Err()
+}
+
+func (downloader *Downloader) waitRetry() error {
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case <-downloader.context().Done():
+		return downloader.context().Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 // caption downloads danmaku, subtitles, etc
 func (downloader *Downloader) caption(url, fileName, ext string, transform func([]byte) ([]byte, error)) error {
+	if err := downloader.checkContext(); err != nil {
+		return err
+	}
 	refer := downloader.option.Refer
 	if refer == "" {
 		refer = url
@@ -111,6 +160,9 @@ func (downloader *Downloader) caption(url, fileName, ext string, transform func(
 			return err
 		}
 	}
+	if err := downloader.checkContext(); err != nil {
+		return err
+	}
 
 	filePath, err := utils.FilePath(fileName, ext, downloader.option.FileNameLength, downloader.option.OutputPath, true)
 	if err != nil {
@@ -122,6 +174,9 @@ func (downloader *Downloader) caption(url, fileName, ext string, transform func(
 	}
 	defer file.Close() // nolint
 
+	if err := downloader.checkContext(); err != nil {
+		return err
+	}
 	if _, err = file.Write(body); err != nil {
 		return err
 	}
@@ -129,6 +184,9 @@ func (downloader *Downloader) caption(url, fileName, ext string, transform func(
 }
 
 func (downloader *Downloader) writeFile(url string, file *os.File, headers map[string]string, tracker *progressTracker, partIndex, partCount int) (int64, error) {
+	if err := downloader.checkContext(); err != nil {
+		return 0, err
+	}
 	res, err := request.RequestWithOptions(http.MethodGet, url, nil, headers, downloader.option.Request)
 	if err != nil {
 		return 0, err
@@ -139,6 +197,7 @@ func (downloader *Downloader) writeFile(url string, file *os.File, headers map[s
 	writer := io.Writer(barWriter)
 	if tracker != nil {
 		writer = &progressWriter{
+			context:   downloader.context(),
 			writer:    barWriter,
 			tracker:   tracker,
 			url:       url,
@@ -152,10 +211,13 @@ func (downloader *Downloader) writeFile(url string, file *os.File, headers map[s
 	if copyErr != nil && copyErr != io.EOF {
 		return written, errors.Errorf("file copy error: %s", copyErr)
 	}
-	return written, nil
+	return written, downloader.checkContext()
 }
 
 func (downloader *Downloader) save(part *extractors.Part, refer, fileName string, tracker *progressTracker, partIndex, partCount int) error {
+	if err := downloader.checkContext(); err != nil {
+		return err
+	}
 	filePath, err := utils.FilePath(fileName, part.Ext, downloader.option.FileNameLength, downloader.option.OutputPath, false)
 	if err != nil {
 		return err
@@ -202,7 +264,7 @@ func (downloader *Downloader) save(part *extractors.Part, refer, fileName string
 		// must close the file before rename or it will cause
 		// `The process cannot access the file because it is being used by another process.` error.
 		file.Close() // nolint
-		if err == nil {
+		if err == nil && downloader.checkContext() == nil {
 			os.Rename(tempFilePath, filePath) // nolint
 		}
 	}()
@@ -233,7 +295,9 @@ func (downloader *Downloader) save(part *extractors.Part, refer, fileName string
 				}
 				temp += written
 				headers["Range"] = fmt.Sprintf("bytes=%d-%d", temp, end)
-				time.Sleep(1 * time.Second)
+				if err := downloader.waitRetry(); err != nil {
+					return err
+				}
 			}
 			start = end + 1
 		}
@@ -248,7 +312,9 @@ func (downloader *Downloader) save(part *extractors.Part, refer, fileName string
 			}
 			temp += written
 			headers["Range"] = fmt.Sprintf("bytes=%d-", temp)
-			time.Sleep(1 * time.Second)
+			if err := downloader.waitRetry(); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -256,6 +322,9 @@ func (downloader *Downloader) save(part *extractors.Part, refer, fileName string
 }
 
 func (downloader *Downloader) multiThreadSave(dataPart *extractors.Part, refer, fileName string, tracker *progressTracker, partIndex, partCount int) error {
+	if err := downloader.checkContext(); err != nil {
+		return err
+	}
 	filePath, err := utils.FilePath(fileName, dataPart.Ext, downloader.option.FileNameLength, downloader.option.OutputPath, false)
 	if err != nil {
 		return err
@@ -376,8 +445,17 @@ func (downloader *Downloader) multiThreadSave(dataPart *extractors.Part, refer, 
 	var errs []error
 	var mu sync.Mutex
 	for _, part := range unfinishedPart {
-		wgp.Add()
+		if !wgp.AddContext(downloader.context()) {
+			break
+		}
 		go func(part *FilePartMeta) {
+			if err := downloader.checkContext(); err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+				wgp.Done()
+				return
+			}
 			file, err := os.OpenFile(filePartPath(filePath, part), os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0666)
 			if err != nil {
 				mu.Lock()
@@ -411,6 +489,12 @@ func (downloader *Downloader) multiThreadSave(dataPart *extractors.Part, refer, 
 				}
 			}
 			for remainingSize > 0 {
+				if err := downloader.checkContext(); err != nil {
+					mu.Lock()
+					errs = append(errs, err)
+					mu.Unlock()
+					return
+				}
 				end = computeEnd(part.Cur, chunkSize, part.End)
 				headers["Range"] = fmt.Sprintf("bytes=%d-%d", part.Cur, end)
 				temp := part.Cur
@@ -425,6 +509,12 @@ func (downloader *Downloader) multiThreadSave(dataPart *extractors.Part, refer, 
 						mu.Unlock()
 						return
 					}
+					if err := downloader.waitRetry(); err != nil {
+						mu.Lock()
+						errs = append(errs, err)
+						mu.Unlock()
+						return
+					}
 					temp += written
 					headers["Range"] = fmt.Sprintf("bytes=%d-%d", temp, end)
 				}
@@ -433,6 +523,9 @@ func (downloader *Downloader) multiThreadSave(dataPart *extractors.Part, refer, 
 		}(part)
 	}
 	wgp.Wait()
+	if err := downloader.checkContext(); err != nil {
+		return err
+	}
 	if len(errs) > 0 {
 		return errs[0]
 	}
@@ -440,8 +533,11 @@ func (downloader *Downloader) multiThreadSave(dataPart *extractors.Part, refer, 
 }
 
 func (downloader *Downloader) mergeMultiPart(filepath string, parts []*FilePartMeta, tracker *progressTracker, url string, partIndex, partCount int) error {
+	if err := downloader.checkContext(); err != nil {
+		return err
+	}
 	tracker.emit(ProgressMerging, url, partIndex, partCount)
-	return mergeMultiPart(filepath, parts)
+	return mergeMultiPart(downloader.context(), filepath, parts)
 }
 
 func filePartPath(filepath string, part *FilePartMeta) string {
@@ -514,20 +610,30 @@ func writeFilePartMeta(file *os.File, meta *FilePartMeta) error {
 	return binary.Write(file, binary.LittleEndian, meta)
 }
 
-func mergeMultiPart(filepath string, parts []*FilePartMeta) error {
+func mergeMultiPart(ctx context.Context, filepath string, parts []*FilePartMeta) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	tempFilePath := filepath + DOWNLOAD_FILE_EXT
 	tempFile, err := os.OpenFile(tempFilePath, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0666)
 	if err != nil {
 		return err
 	}
+	defer tempFile.Close() // nolint
 	var partFiles []*os.File
+	completed := false
 	defer func() {
 		for _, f := range partFiles {
-			f.Close()           // nolint
-			os.Remove(f.Name()) // nolint
+			f.Close() // nolint
+			if completed {
+				os.Remove(f.Name()) // nolint
+			}
 		}
 	}()
 	for _, part := range parts {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		file, err := os.Open(filePartPath(filepath, part))
 		if err != nil {
 			return err
@@ -537,17 +643,28 @@ func mergeMultiPart(filepath string, parts []*FilePartMeta) error {
 		if err != nil {
 			return err
 		}
-		_, err = io.Copy(tempFile, file)
+		_, err = io.Copy(&contextWriter{context: ctx, writer: tempFile}, file)
 		if err != nil {
 			return err
 		}
 	}
-	tempFile.Close() // nolint
-	err = os.Rename(tempFilePath, filepath)
-	return err
+	if err := tempFile.Close(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := os.Rename(tempFilePath, filepath); err != nil {
+		return err
+	}
+	completed = true
+	return nil
 }
 
 func (downloader *Downloader) aria2(title string, stream *extractors.Stream) error {
+	if err := downloader.checkContext(); err != nil {
+		return err
+	}
 	rpcData := Aria2RPCData{
 		JSONRPC: "2.0",
 		ID:      "lux", // can be modified
@@ -561,6 +678,9 @@ func (downloader *Downloader) aria2(title string, stream *extractors.Stream) err
 	var inputs Aria2Input
 	inputs.Header = append(inputs.Header, "Referer: "+downloader.option.Refer)
 	for i := range urls {
+		if err := downloader.checkContext(); err != nil {
+			return err
+		}
 		rpcData.Params[1] = urls[i : i+1]
 		inputs.Out = fmt.Sprintf("%s[%d].%s", title, i, stream.Parts[0].Ext)
 		rpcData.Params[2] = &inputs
@@ -569,7 +689,7 @@ func (downloader *Downloader) aria2(title string, stream *extractors.Stream) err
 			return err
 		}
 		reqURL := fmt.Sprintf("%s://%s/jsonrpc", downloader.option.Aria2Method, downloader.option.Aria2Addr)
-		req, err := http.NewRequest(http.MethodPost, reqURL, bytes.NewBuffer(jsonData))
+		req, err := http.NewRequestWithContext(downloader.context(), http.MethodPost, reqURL, bytes.NewBuffer(jsonData))
 		if err != nil {
 			return err
 		}
@@ -590,6 +710,9 @@ func (downloader *Downloader) aria2(title string, stream *extractors.Stream) err
 
 // Download download urls
 func (downloader *Downloader) Download(data *extractors.Data) error {
+	if err := downloader.checkContext(); err != nil {
+		return err
+	}
 	if len(data.Streams) == 0 {
 		return errors.Errorf("no streams in title %s", data.Title)
 	}
@@ -653,6 +776,9 @@ func (downloader *Downloader) Download(data *extractors.Data) error {
 	if downloader.option.Caption && data.Captions != nil {
 		fmt.Println("\nDownloading captions...")
 		for k, v := range data.Captions {
+			if err := downloader.checkContext(); err != nil {
+				return err
+			}
 			if v != nil {
 				fmt.Printf("Downloading %s ...\n", k)
 				if err := downloader.caption(v.URL, title, v.Ext, v.Transform); err != nil {
@@ -683,7 +809,7 @@ func (downloader *Downloader) Download(data *extractors.Data) error {
 	if err != nil {
 		return err
 	}
-	tracker := newProgressTracker(downloader.option.Progress, mergedFilePath, stream.Size)
+	tracker := newProgressTracker(downloader.context(), downloader.option.Progress, mergedFilePath, stream.Size)
 	tracker.emit(ProgressPreparing, "", 0, len(stream.Parts))
 	_, mergedFileExists, err := utils.FileSize(mergedFilePath)
 	if err != nil {
@@ -738,6 +864,9 @@ func (downloader *Downloader) Download(data *extractors.Data) error {
 	lock := sync.Mutex{}
 	parts := make([]string, len(stream.Parts))
 	for index, part := range stream.Parts {
+		if err := downloader.checkContext(); err != nil {
+			break
+		}
 		if len(errs) > 0 {
 			break
 		}
@@ -753,9 +882,17 @@ func (downloader *Downloader) Download(data *extractors.Data) error {
 		}
 		parts[index] = partFilePath
 
-		wgp.Add()
+		if !wgp.AddContext(downloader.context()) {
+			break
+		}
 		go func(part *extractors.Part, fileName string) {
 			defer wgp.Done()
+			if err := downloader.checkContext(); err != nil {
+				lock.Lock()
+				errs = append(errs, err)
+				lock.Unlock()
+				return
+			}
 			var err error
 			if downloader.option.MultiThread {
 				err = downloader.multiThreadSave(part, data.URL, fileName, tracker, index, len(stream.Parts))
@@ -771,6 +908,9 @@ func (downloader *Downloader) Download(data *extractors.Data) error {
 		}(part, partFileName)
 	}
 	wgp.Wait()
+	if err := downloader.checkContext(); err != nil {
+		return err
+	}
 	if len(errs) > 0 {
 		return errs[0]
 	}
@@ -783,6 +923,9 @@ func (downloader *Downloader) Download(data *extractors.Data) error {
 
 	if !downloader.option.Silent {
 		fmt.Printf("Merging video parts into %s\n", mergedFilePath)
+	}
+	if err := downloader.checkContext(); err != nil {
+		return err
 	}
 	tracker.emit(ProgressMerging, "", 0, len(stream.Parts))
 	if stream.Ext != "mp4" || stream.NeedMux {
@@ -798,6 +941,9 @@ func (downloader *Downloader) Download(data *extractors.Data) error {
 	}
 
 	if downloader.option.EmbedSubtitle && len(subtitlePaths) > 0 {
+		if err := downloader.checkContext(); err != nil {
+			return err
+		}
 		if !downloader.option.Silent {
 			fmt.Println("Embedding subtitles...")
 		}
@@ -810,6 +956,9 @@ func (downloader *Downloader) Download(data *extractors.Data) error {
 		}
 	}
 
+	if err := downloader.checkContext(); err != nil {
+		return err
+	}
 	tracker.emit(ProgressFinished, "", 0, len(stream.Parts))
 	return nil
 }

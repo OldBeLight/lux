@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"context"
 	"math"
 	"sync"
 )
@@ -27,6 +28,17 @@ func NewWaitGroupPool(size int) *WaitGroupPool {
 func (p *WaitGroupPool) Add() {
 	p.pool <- struct{}{}
 	p.wg.Add(1)
+}
+
+// AddContext acquires a worker slot unless the invocation has been canceled.
+func (p *WaitGroupPool) AddContext(ctx context.Context) bool {
+	select {
+	case p.pool <- struct{}{}:
+		p.wg.Add(1)
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // Done decrements the WaitGroup counter by one.

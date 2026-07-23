@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,9 +13,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/OldBeLight/lux/extractors"
 	"github.com/OldBeLight/lux/request"
+	"github.com/OldBeLight/lux/utils"
 )
 
 func TestDownloadProgressSingleFile(t *testing.T) {
@@ -75,6 +78,129 @@ func TestDownloadUsesRequestContext(t *testing.T) {
 	}
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Download() error = %v, want context.Canceled", err)
+	}
+}
+
+func TestDownloadCancellationJoinsAllPartBodiesAndFencesProgress(t *testing.T) {
+	started := make(chan struct{}, 2)
+	stopped := make(chan struct{}, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		defer func() { stopped <- struct{}{} }()
+		w.Header().Set("Content-Length", "1048576")
+		flusher, _ := w.(http.Flusher)
+		chunk := make([]byte, 1024)
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			default:
+			}
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	recorder := newProgressRecorder()
+	data := &extractors.Data{
+		Site: "test", Title: "cancel-workers", Type: extractors.DataTypeImage, URL: server.URL,
+		Streams: map[string]*extractors.Stream{"default": {
+			ID: "default", Ext: "jpg", Size: 2 * 1048576,
+			Parts: []*extractors.Part{
+				{URL: server.URL + "/first", Size: 1048576, Ext: "jpg"},
+				{URL: server.URL + "/second", Size: 1048576, Ext: "jpg"},
+			},
+		}},
+	}
+	done := make(chan error, 1)
+	outputPath := t.TempDir()
+	go func() {
+		done <- New(Options{
+			Silent: true, OutputPath: outputPath, RetryTimes: 1, ThreadNumber: 2,
+			Request:  request.Options{RetryTimes: 1, Context: ctx},
+			Progress: recorder.Record,
+		}).Download(data)
+	}()
+	for range 2 {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("part worker did not start")
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Download() error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Download abandoned part workers after cancellation")
+	}
+	for range 2 {
+		select {
+		case <-stopped:
+		case <-time.After(time.Second):
+			t.Fatal("Download returned before every response body closed")
+		}
+	}
+	eventCount := len(recorder.Events())
+	time.Sleep(50 * time.Millisecond)
+	if got := len(recorder.Events()); got != eventCount {
+		t.Fatalf("late progress callback after Download return: %d -> %d", eventCount, got)
+	}
+}
+
+type recordingMergeRunner struct {
+	called bool
+}
+
+func (runner *recordingMergeRunner) Run(context.Context, string, []string, io.Writer) error {
+	runner.called = true
+	return nil
+}
+
+func TestCancellationFromProgressStopsBeforeMergeAdmission(t *testing.T) {
+	body := []byte("part")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		_, _ = w.Write(body)
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runner := &recordingMergeRunner{}
+	data := &extractors.Data{
+		Site: "test", Title: "merge-fence", Type: extractors.DataTypeVideo, URL: server.URL,
+		Streams: map[string]*extractors.Stream{"default": {
+			ID: "default", Ext: "mp4", NeedMux: true, Size: int64(2 * len(body)),
+			Parts: []*extractors.Part{
+				{URL: server.URL + "/first", Size: int64(len(body)), Ext: "mp4"},
+				{URL: server.URL + "/second", Size: int64(len(body)), Ext: "mp4"},
+			},
+		}},
+	}
+	err := New(Options{
+		Silent: true, OutputPath: t.TempDir(), RetryTimes: 1, ThreadNumber: 2,
+		Request: request.Options{RetryTimes: 1, Context: ctx},
+		FFmpeg:  utils.FFmpegOptions{Context: ctx, Executable: "verified-ffmpeg", Runner: runner},
+		Progress: func(event ProgressEvent) {
+			if event.DownloadedBytes > 0 {
+				cancel()
+			}
+		},
+	}).Download(data)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Download() error = %v, want context.Canceled", err)
+	}
+	if runner.called {
+		t.Fatal("FFmpeg merge started after progress callback canceled invocation")
 	}
 }
 

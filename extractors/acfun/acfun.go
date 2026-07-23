@@ -61,16 +61,20 @@ func (e *extractor) Extract(URL string, option extractors.Options) ([]*extractor
 		epDatas = append(epDatas, &bgData.episodeData)
 	}
 
-	datas := make([]*extractors.Data, 0)
+	datas := make([]*extractors.Data, len(epDatas))
 
 	wgp := utils.NewWaitGroupPool(option.ThreadNumber)
-	for _, epData := range epDatas {
+	for index, epData := range epDatas {
+		if !wgp.AddContext(request.Context()) {
+			break
+		}
 		t := epData
-		wgp.Add()
-		go func() {
+		go func(index int) {
 			defer wgp.Done()
-			datas = append(datas, extractBangumi(concatURL(t)))
-		}()
+			if request.Context().Err() == nil {
+				datas[index] = extractBangumi(concatURL(t))
+			}
+		}(index)
 	}
 	wgp.Wait()
 	return datas, nil

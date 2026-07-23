@@ -47,9 +47,10 @@ func (e *extractor) Extract(url string, option extractors.Options) ([]*extractor
 	if err != nil {
 		return nil, err
 	}
+	callContext := request.Context()
 
 	if !option.Playlist {
-		video, err := client.GetVideo(url)
+		video, err := client.GetVideoContext(callContext, url)
 		if err != nil {
 			return nil, errors.WithStack(err)
 		}
@@ -68,7 +69,7 @@ func (e *extractor) Extract(url string, option extractors.Options) ([]*extractor
 		return []*extractors.Data{data}, nil
 	}
 
-	playlist, err := client.GetPlaylist(url)
+	playlist, err := client.GetPlaylistContext(callContext, url)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -82,10 +83,12 @@ func (e *extractor) Extract(url string, option extractors.Options) ([]*extractor
 			continue
 		}
 
-		wgp.Add()
+		if !wgp.AddContext(callContext) {
+			break
+		}
 		go func(index int, entry *youtube.PlaylistEntry, extractedData []*extractors.Data) {
 			defer wgp.Done()
-			video, err := client.VideoFromPlaylistEntry(entry)
+			video, err := client.VideoFromPlaylistEntryContext(callContext, entry)
 			if err != nil {
 				return
 			}

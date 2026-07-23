@@ -5,6 +5,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/OldBeLight/lux/request"
@@ -77,5 +80,36 @@ func TestExtractWithRequestOptionsScopesRequestOptions(t *testing.T) {
 	}
 	if len(videos) != 1 || videos[0].Site != "library-site" {
 		t.Fatalf("videos = %#v", videos)
+	}
+}
+
+func TestLibraryExtractorsDoNotBypassInvocationContextForHTTP(t *testing.T) {
+	err := filepath.Walk(".", func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if info.IsDir() || strings.HasSuffix(path, "_test.go") || filepath.Ext(path) != ".go" {
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		source := string(raw)
+		for _, forbidden := range []string{
+			"http.Get(",
+			"http.NewRequest(",
+			".GetVideo(",
+			".GetPlaylist(",
+			".VideoFromPlaylistEntry(",
+		} {
+			if strings.Contains(source, forbidden) {
+				t.Errorf("%s bypasses invocation context with %q", path, forbidden)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

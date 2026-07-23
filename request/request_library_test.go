@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestRequestWithOptionsUsesProxy(t *testing.T) {
@@ -56,6 +57,65 @@ func TestRequestWithOptionsUsesContext(t *testing.T) {
 	}
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("RequestWithOptions() error = %v, want context.Canceled", err)
+	}
+}
+
+func TestRequestRetryWaitStopsImmediatelyOnContextCancellation(t *testing.T) {
+	started := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		started <- struct{}{}
+		http.Error(w, "retry", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := RequestWithOptions(http.MethodGet, server.URL, nil, nil, Options{
+			RetryTimes: 5,
+			Context:    ctx,
+		})
+		done <- err
+	}()
+	<-started
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RequestWithOptions() error = %v, want context.Canceled", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("request retry backoff ignored context cancellation")
+	}
+}
+
+func TestWithOptionsWaiterCanCancelWithoutWaitingForAnotherExtraction(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- WithOptions(Options{Context: context.Background()}, func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	started := time.Now()
+	err := WithOptions(Options{Context: ctx}, func() error {
+		t.Fatal("canceled waiter entered scoped request options")
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("WithOptions() error = %v, want context.Canceled", err)
+	}
+	if time.Since(started) > 100*time.Millisecond {
+		t.Fatal("canceled scoped-options waiter blocked behind another extraction")
+	}
+	close(release)
+	if err := <-firstDone; err != nil {
+		t.Fatal(err)
 	}
 }
 

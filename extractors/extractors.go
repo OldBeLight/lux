@@ -64,6 +64,12 @@ func Extract(u string, option Options) ([]*Data, error) {
 
 // ExtractWithRequestOptions extracts data with request options scoped to this call.
 func ExtractWithRequestOptions(u string, option Options, requestOptions request.Options) ([]*Data, error) {
+	ctx := requestOptions.Context
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	var videos []*Data
 	err := request.WithOptions(requestOptions, func() error {
 		var err error
@@ -72,6 +78,11 @@ func ExtractWithRequestOptions(u string, option Options, requestOptions request.
 	})
 	if err != nil {
 		return nil, err
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	return videos, nil
 }
