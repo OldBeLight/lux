@@ -1,10 +1,14 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -22,6 +26,22 @@ const Name = "lux"
 
 // This value will be injected into the corresponding git tag value at build time using `-ldflags`.
 var version = "v0.0.0"
+
+type commandRunner struct{}
+
+func (commandRunner) Run(ctx context.Context, executable string, args []string, stderr io.Writer) error {
+	cmd := exec.CommandContext(ctx, executable, args...)
+	cmd.Stderr = stderr
+	return cmd.Run()
+}
+
+func ffmpegOptions(ctx context.Context) utils.FFmpegOptions {
+	executable := "ffmpeg"
+	if runtime.GOOS == "windows" {
+		executable = "ffmpeg.exe"
+	}
+	return utils.FFmpegOptions{Context: ctx, Executable: executable, Runner: commandRunner{}}
+}
 
 func init() {
 	cli.VersionPrinter = func(c *cli.Context) {
@@ -322,6 +342,7 @@ func download(c *cli.Context, videoURL string) error {
 		RetryTimes:     int(c.Uint("retry")),
 		ChunkSizeMB:    int(c.Uint("chunk-size")),
 		Request:        request.CurrentOptions(),
+		FFmpeg:         ffmpegOptions(c.Context),
 		UseAria2RPC:    c.Bool("aria2"),
 		Aria2Token:     c.String("aria2-token"),
 		Aria2Method:    c.String("aria2-method"),

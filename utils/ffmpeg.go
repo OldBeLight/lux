@@ -2,37 +2,52 @@ package utils
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 
 	"github.com/pkg/errors"
 )
 
-func findFFmpegExecutable() string {
-	ffmpegFileName := "ffmpeg"
-	if runtime.GOOS == "windows" {
-		ffmpegFileName = "ffmpeg.exe" // 在Windows上添加.exe擴展名
-	}
-	// 嘗試在當前目錄中查找ffmpeg
-	matches, err := filepath.Glob("./" + ffmpegFileName)
-	if err == nil && len(matches) > 0 {
-		// 如果在當前目錄找到了ffmpeg，直接返回這個路徑
-		return "./" + ffmpegFileName
-	}
-
-	// 返回從PATH中找到的ffmpeg路徑
-	return ffmpegFileName
+// CommandRunner owns one exact external command and does not return until all
+// command-owned work has stopped.
+type CommandRunner interface {
+	Run(context.Context, string, []string, io.Writer) error
 }
 
-func runMergeCmd(cmd *exec.Cmd, paths []string, mergeFilePath string) error {
+// FFmpegOptions makes merge process ownership explicit for library callers.
+// Executable is used exactly as supplied; the library never searches PATH.
+type FFmpegOptions struct {
+	Context    context.Context
+	Executable string
+	Runner     CommandRunner
+}
+
+func (options FFmpegOptions) validate() error {
+	if options.Context == nil {
+		return errors.New("ffmpeg context is required")
+	}
+	if err := options.Context.Err(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(options.Executable) == "" {
+		return errors.New("ffmpeg executable is required")
+	}
+	if options.Runner == nil {
+		return errors.New("ffmpeg command runner is required")
+	}
+	return nil
+}
+
+func runMergeCmd(options FFmpegOptions, args []string, paths []string, mergeFilePath string) error {
+	if err := options.validate(); err != nil {
+		return err
+	}
 	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	err := cmd.Run()
-	if err != nil {
+	if err := options.Runner.Run(options.Context, options.Executable, args, &stderr); err != nil {
 		return errors.Errorf("%s\n%s", err, stderr.String())
 	}
 
@@ -48,7 +63,7 @@ func runMergeCmd(cmd *exec.Cmd, paths []string, mergeFilePath string) error {
 
 // MergeFilesWithSameExtension merges files that have the same extension into one.
 // Can also handle merging audio and video.
-func MergeFilesWithSameExtension(paths []string, mergedFilePath string) error {
+func MergeFilesWithSameExtension(options FFmpegOptions, paths []string, mergedFilePath string) error {
 	cmds := []string{
 		"-y",
 	}
@@ -57,25 +72,33 @@ func MergeFilesWithSameExtension(paths []string, mergedFilePath string) error {
 	}
 	cmds = append(cmds, "-c:v", "copy", "-c:a", "copy", mergedFilePath)
 
-	return runMergeCmd(exec.Command(findFFmpegExecutable(), cmds...), paths, "")
+	return runMergeCmd(options, cmds, paths, "")
 }
 
 // MergeToMP4 merges video parts to an MP4 file.
-func MergeToMP4(paths []string, mergedFilePath string, filename string) error {
+func MergeToMP4(options FFmpegOptions, paths []string, mergedFilePath string, filename string) error {
 	mergeFilePath := filename + ".txt" // merge list file should be in the current directory
 
 	// write ffmpeg input file list
-	mergeFile, _ := os.Create(mergeFilePath)
-	for _, path := range paths {
-		mergeFile.Write([]byte(fmt.Sprintf("file '%s'\n", path))) // nolint
+	mergeFile, err := os.Create(mergeFilePath)
+	if err != nil {
+		return err
 	}
-	mergeFile.Close() // nolint
+	for _, path := range paths {
+		if _, err := mergeFile.Write([]byte(fmt.Sprintf("file '%s'\n", path))); err != nil {
+			_ = mergeFile.Close()
+			return err
+		}
+	}
+	if err := mergeFile.Close(); err != nil {
+		return err
+	}
 
-	cmd := exec.Command(
-		findFFmpegExecutable(), "-y", "-f", "concat", "-safe", "0",
+	args := []string{
+		"-y", "-f", "concat", "-safe", "0",
 		"-i", mergeFilePath, "-c", "copy", "-bsf:a", "aac_adtstoasc", mergedFilePath,
-	)
-	return runMergeCmd(cmd, paths, mergeFilePath)
+	}
+	return runMergeCmd(options, args, paths, mergeFilePath)
 }
 
 // ISO 639-2 language code mapping
@@ -114,7 +137,7 @@ func subtitleCodec(ext string) string {
 }
 
 // EmbedSubtitles embeds subtitles into the video.
-func EmbedSubtitles(videoPath string, subtitlePaths []string, langs []string) error {
+func EmbedSubtitles(options FFmpegOptions, videoPath string, subtitlePaths []string, langs []string) error {
 	ext := filepath.Ext(videoPath)
 	tempOutput := videoPath + ".temp" + ext
 
@@ -150,7 +173,7 @@ func EmbedSubtitles(videoPath string, subtitlePaths []string, langs []string) er
 
 	cmds = append(cmds, tempOutput)
 
-	if err := runMergeCmd(exec.Command(findFFmpegExecutable(), cmds...), []string{videoPath}, ""); err != nil {
+	if err := runMergeCmd(options, cmds, []string{videoPath}, ""); err != nil {
 		return err
 	}
 	return os.Rename(tempOutput, videoPath)

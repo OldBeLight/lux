@@ -42,6 +42,7 @@ type Options struct {
 	RetryTimes   int
 	ChunkSizeMB  int
 	Request      request.Options
+	FFmpeg       utils.FFmpegOptions
 	// Aria2
 	UseAria2RPC bool
 	Aria2Token  string
@@ -719,7 +720,7 @@ func (downloader *Downloader) Download(data *extractors.Data) error {
 			if !downloader.option.Silent {
 				fmt.Println("Embedding subtitles...")
 			}
-			if err := utils.EmbedSubtitles(mergedFilePath, subtitlePaths, subtitleLangs); err != nil {
+			if err := utils.EmbedSubtitles(downloader.option.FFmpeg, mergedFilePath, subtitlePaths, subtitleLangs); err != nil {
 				tracker.emit(ProgressError, stream.Parts[0].URL, 0, 1)
 				return err
 			}
@@ -785,12 +786,12 @@ func (downloader *Downloader) Download(data *extractors.Data) error {
 	}
 	tracker.emit(ProgressMerging, "", 0, len(stream.Parts))
 	if stream.Ext != "mp4" || stream.NeedMux {
-		if err := utils.MergeFilesWithSameExtension(parts, mergedFilePath); err != nil {
+		if err := utils.MergeFilesWithSameExtension(downloader.option.FFmpeg, parts, mergedFilePath); err != nil {
 			tracker.emit(ProgressError, "", 0, len(stream.Parts))
 			return err
 		}
 	} else {
-		if err := utils.MergeToMP4(parts, mergedFilePath, title); err != nil {
+		if err := utils.MergeToMP4(downloader.option.FFmpeg, parts, mergedFilePath, title); err != nil {
 			tracker.emit(ProgressError, "", 0, len(stream.Parts))
 			return err
 		}
@@ -800,7 +801,7 @@ func (downloader *Downloader) Download(data *extractors.Data) error {
 		if !downloader.option.Silent {
 			fmt.Println("Embedding subtitles...")
 		}
-		if err := utils.EmbedSubtitles(mergedFilePath, subtitlePaths, subtitleLangs); err != nil {
+		if err := utils.EmbedSubtitles(downloader.option.FFmpeg, mergedFilePath, subtitlePaths, subtitleLangs); err != nil {
 			tracker.emit(ProgressError, "", 0, len(stream.Parts))
 			return err
 		}
